@@ -281,6 +281,124 @@ class QReservoirLayerShapeModel(nn.Module):
         ]
 
 
+class QReservoirCoordinateShapeModel(nn.Module):
+    """
+    Coordinate-aware shape model.
+
+    For each layer, a hybrid EncoderQReservoirDecoder maps event-level
+    conditioning to quantum reservoir features. A shared voxel decoder then
+    scores each voxel from [event_features, voxel_coordinates], and a softmax
+    over voxels gives a normalized layer shape.
+    """
+
+    def __init__(
+        self,
+        layer_sizes: List[int],
+        coord_dim: int,
+        latent_dim: int = 4,
+        n_qubits: int = 8,
+        n_reservoir_layers: int = 2,
+        hidden_dim: int = 64,
+        coord_hidden_dim: int = 64,
+        qml_device_name: str = "default.qubit",
+        shots: int = None,
+        seed: int = 321,
+        energy_scale: float = 12.0,
+    ) -> None:
+        super().__init__()
+        self.layer_sizes = layer_sizes
+        self.coord_dim = coord_dim
+        self.latent_dim = latent_dim
+        self.energy_scale = energy_scale
+        condition_dim = 3 + latent_dim
+
+        self.blocks = nn.ModuleList(
+            [
+                EncoderQReservoirDecoder(
+                    condition_dim=condition_dim,
+                    output_dim=n_qubits,
+                    n_qubits=n_qubits,
+                    n_reservoir_layers=n_reservoir_layers,
+                    encoder_hidden_dim=hidden_dim,
+                    decoder_hidden_dim=hidden_dim,
+                    qml_device_name=qml_device_name,
+                    shots=shots,
+                    output_activation="identity",
+                    seed=seed + layer_idx,
+                )
+                for layer_idx, _ in enumerate(layer_sizes)
+            ]
+        )
+        self.coordinate_decoder = nn.Sequential(
+            nn.Linear(n_qubits + coord_dim, coord_hidden_dim),
+            nn.SiLU(),
+            nn.Linear(coord_hidden_dim, coord_hidden_dim),
+            nn.SiLU(),
+            nn.Linear(coord_hidden_dim, 1),
+        )
+
+    def make_condition(
+        self,
+        incident_energy: torch.Tensor,
+        layer_energy: torch.Tensor,
+        layer_idx: int,
+        noise: torch.Tensor,
+    ) -> torch.Tensor:
+        n_samples = incident_energy.shape[0]
+        log_inc = torch.log1p(incident_energy.clamp_min(0.0)).unsqueeze(1) / self.energy_scale
+        log_layer = torch.log1p(layer_energy.clamp_min(0.0)).unsqueeze(1) / self.energy_scale
+        layer_code = torch.full(
+            (n_samples, 1),
+            float(layer_idx) / max(len(self.layer_sizes) - 1, 1),
+            device=incident_energy.device,
+            dtype=incident_energy.dtype,
+        )
+        return torch.cat([log_inc, log_layer, layer_code, noise], dim=1)
+
+    def forward_layer(
+        self,
+        layer_idx: int,
+        incident_energy: torch.Tensor,
+        layer_energy: torch.Tensor,
+        noise: torch.Tensor,
+        layer_coords: torch.Tensor,
+    ) -> torch.Tensor:
+        if layer_coords.shape != (self.layer_sizes[layer_idx], self.coord_dim):
+            raise ValueError(
+                f"layer_coords for layer {layer_idx} has shape {tuple(layer_coords.shape)}, "
+                f"expected {(self.layer_sizes[layer_idx], self.coord_dim)}."
+            )
+
+        condition = self.make_condition(incident_energy, layer_energy, layer_idx, noise)
+        event_features = self.blocks[layer_idx](condition)
+        n_samples = incident_energy.shape[0]
+        n_voxels = layer_coords.shape[0]
+        coords = layer_coords.to(device=incident_energy.device, dtype=incident_energy.dtype)
+        event_features = event_features[:, None, :].expand(n_samples, n_voxels, event_features.shape[1])
+        coords = coords[None, :, :].expand(n_samples, n_voxels, self.coord_dim)
+        decoder_input = torch.cat([event_features, coords], dim=2)
+        scores = self.coordinate_decoder(decoder_input).squeeze(-1)
+        return torch.softmax(scores, dim=1)
+
+    def forward(
+        self,
+        incident_energy: torch.Tensor,
+        layer_energies: torch.Tensor,
+        noises: torch.Tensor,
+        layer_coords: List[torch.Tensor],
+    ) -> List[torch.Tensor]:
+        return [
+            self.forward_layer(
+                layer_idx,
+                incident_energy,
+                layer_energies[:, layer_idx],
+                noises[:, layer_idx, :],
+                layer_coords[layer_idx],
+            )
+            for layer_idx in range(len(self.layer_sizes))
+        ]
+
+
 def reconstruct_showers(layer_energies: torch.Tensor, shapes: List[torch.Tensor]) -> torch.Tensor:
     """Concatenate E_l * normalized_shape_l into one flat shower tensor."""
     layers = [layer_energies[:, i : i + 1] * shape for i, shape in enumerate(shapes)]
@@ -327,5 +445,22 @@ def sample_full_shower(
     layer_energies = energy_model(incident_energy, z_energy)
     z_shape = torch.randn(incident_energy.shape[0], len(shape_model.layer_sizes), latent_dim, device=device)
     shapes = shape_model(incident_energy, layer_energies, z_shape)
+    showers = reconstruct_showers(layer_energies, shapes)
+    return showers, layer_energies, shapes
+
+
+def sample_full_shower_coordinate(
+    energy_model: QReservoirLayerEnergyModel,
+    shape_model: QReservoirCoordinateShapeModel,
+    incident_energy: torch.Tensor,
+    latent_dim: int,
+    layer_coords: List[torch.Tensor],
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor, List[torch.Tensor]]:
+    """Generate complete showers with the coordinate-aware shape model."""
+    z_energy = torch.randn(incident_energy.shape[0], latent_dim, device=device)
+    layer_energies = energy_model(incident_energy, z_energy)
+    z_shape = torch.randn(incident_energy.shape[0], len(shape_model.layer_sizes), latent_dim, device=device)
+    shapes = shape_model(incident_energy, layer_energies, z_shape, layer_coords)
     showers = reconstruct_showers(layer_energies, shapes)
     return showers, layer_energies, shapes

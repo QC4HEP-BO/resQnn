@@ -23,13 +23,16 @@ import torch
 import torch.nn.functional as F
 from tqdm import tqdm
 
+from calo_geometry import CaloChallengeGeometry, DATASET_GEOMETRY
 from loader import LAYER_SIZES, load_showers, make_toy_showers, split_generative_data
 from models.generative import (
     QReservoirLayerEnergyModel,
     QReservoirLayerShapeModel,
+    QReservoirCoordinateShapeModel,
     layer_energy_loss,
     reconstruct_showers,
     sample_full_shower,
+    sample_full_shower_coordinate,
     shape_cross_entropy,
 )
 
@@ -48,7 +51,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--data-path", type=str, default=None, help="CaloChallenge photon HDF5 file.")
     p.add_argument("--demo", action="store_true", help="Use synthetic calorimeter-like data.")
     p.add_argument("--max-samples", type=int, default=512)
+    p.add_argument("--nEv", "--n-events", dest="n_events", type=int, default=-1, help="Number of events to use; overrides --max-samples when >0.")
     p.add_argument("--layer-sizes", type=str, default="dataset_1", help="dataset_1, dataset_1_pions, or comma list.")
+    p.add_argument("--dataset", choices=sorted(DATASET_GEOMETRY), default="dataset_1_photons", help="CaloChallenge XML geometry preset.")
+    p.add_argument("--geometry-dir", type=str, default="geometry", help="Directory containing XMLHandler.py and XML files.")
+    p.add_argument("--geometry-xml", type=str, default=None, help="Optional XML path overriding --dataset. Requires --particle.")
+    p.add_argument("--particle", type=str, default=None, help="Particle name used with --geometry-xml.")
+    p.add_argument("--geometry-coordinates", choices=["etaphi_rz", "alpharz"], default="alpharz", help="Coordinate representation for coordinate-aware shapes.")
+    p.add_argument("--shape-model", choices=["flat", "coordinate"], default="flat", help="Shape generator architecture.")
+    p.add_argument("--dump-geometry", action="store_true", help="Dump loaded XML geometry into output_dir/geometry_dump.")
+    p.add_argument("--layer-z-file", type=str, default=None, help="Optional JSON file with z_centers for layer depth.")
     p.add_argument("--backend", choices=["simulation", "lightning", "ibmq"], default="simulation")
     p.add_argument("--ibmq-backend", type=str, default="ibm_nairobi")
     p.add_argument("--ibmq-token", type=str, default=None)
@@ -68,13 +80,18 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+def apply_event_limit(args: argparse.Namespace) -> argparse.Namespace:
+    if args.n_events is not None and args.n_events > 0:
+        args.max_samples = args.n_events
+    return args
+
 def set_seed(seed: int) -> None:
     np.random.seed(seed)
     torch.manual_seed(seed)
 
 
 def to_torch_data(data: Dict, device: torch.device) -> Dict:
-    return {
+    result = {
         "showers": torch.tensor(data["showers"], dtype=torch.float32, device=device),
         "incident_energies": torch.tensor(data["incident_energies"], dtype=torch.float32, device=device),
         "layer_energies": torch.tensor(data["layer_energies"], dtype=torch.float32, device=device),
@@ -84,6 +101,12 @@ def to_torch_data(data: Dict, device: torch.device) -> Dict:
         ],
         "layer_sizes": data["layer_sizes"],
     }
+    if "layer_coords" in data:
+        result["layer_coords"] = [
+            torch.tensor(coords, dtype=torch.float32, device=device)
+            for coords in data["layer_coords"]
+        ]
+    return result
 
 
 def batch_indices(n_samples: int, batch_size: int, rng: np.random.Generator) -> List[np.ndarray]:
@@ -269,7 +292,10 @@ def evaluate_shape_model(
     true_layers = data["layer_energies"][:n]
     true_shapes = [shape[:n] for shape in data["normalized_layer_shapes"]]
     noise = torch.randn(n, len(model.layer_sizes), args.latent_dim, device=device)
-    pred_shapes = model(incident, true_layers, noise)
+    if args.shape_model == "coordinate":
+        pred_shapes = model(incident, true_layers, noise, data["layer_coords"])
+    else:
+        pred_shapes = model(incident, true_layers, noise)
     losses = [
         shape_cross_entropy(true_shapes[layer_idx], pred_shapes[layer_idx])
         for layer_idx in range(len(model.layer_sizes))
@@ -305,7 +331,10 @@ def train_layer_shape_model(
             true_shapes = [shape[idx_t] for shape in train["normalized_layer_shapes"]]
             noise = torch.randn(len(idx), n_layers, args.latent_dim, device=device)
 
-            pred_shapes = model(incident, true_layers, noise)
+            if args.shape_model == "coordinate":
+                pred_shapes = model(incident, true_layers, noise, train["layer_coords"])
+            else:
+                pred_shapes = model(incident, true_layers, noise)
             ce_loss = torch.stack(
                 [
                     shape_cross_entropy(true_shapes[layer_idx], pred_shapes[layer_idx])
@@ -353,9 +382,14 @@ def evaluate_generator(
     incident = data["incident_energies"][:n]
     showers_true = data["showers"][:n]
     layer_e_true = data["layer_energies"][:n]
-    showers_hat, layer_e_hat, _ = sample_full_shower(
-        energy_model, shape_model, incident, args.latent_dim, device
-    )
+    if args.shape_model == "coordinate":
+        showers_hat, layer_e_hat, _ = sample_full_shower_coordinate(
+            energy_model, shape_model, incident, args.latent_dim, data["layer_coords"], device
+        )
+    else:
+        showers_hat, layer_e_hat, _ = sample_full_shower(
+            energy_model, shape_model, incident, args.latent_dim, device
+        )
     eps = 1e-8
     total_true = layer_e_true.sum(dim=1)
     total_hat = layer_e_hat.sum(dim=1)
@@ -380,13 +414,45 @@ def main() -> None:
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    layer_sizes = parse_layer_sizes(args.layer_sizes)
+    apply_event_limit(args)
+
+    geometry = None
+    if args.shape_model == "coordinate":
+        geometry = CaloChallengeGeometry.from_xml(
+            geometry_dir=args.geometry_dir,
+            dataset=args.dataset,
+            coordinate_mode=args.geometry_coordinates,
+            geometry_xml=args.geometry_xml,
+            particle=args.particle,
+            layer_z_file=args.layer_z_file,
+        )
+        layer_sizes = list(geometry.layer_sizes)
+        if args.dump_geometry:
+            geometry.dump_geometry(out_dir / "geometry_dump")
+    else:
+        layer_sizes = parse_layer_sizes(args.layer_sizes)
+
     if args.demo or args.data_path is None:
         print("[data] using synthetic photon-like showers")
         data = make_toy_showers(args.max_samples, layer_sizes=layer_sizes, seed=args.seed)
+        if geometry is not None:
+            data.update(
+                {
+                    "layer_coords": [coords.astype(np.float32) for coords in geometry.layer_coords],
+                    "geometry_metadata": dict(geometry.metadata),
+                    "bin_edges": geometry.bin_edges.astype(np.int64),
+                    "relevant_layers": geometry.relevant_layers.astype(np.int64),
+                }
+            )
     else:
         print(f"[data] loading {args.data_path}")
-        data = load_showers(args.data_path, max_samples=args.max_samples, layer_sizes=layer_sizes)
+        data = load_showers(
+            args.data_path,
+            max_samples=args.max_samples,
+            layer_sizes=layer_sizes,
+            geometry=geometry,
+            n_events=args.n_events,
+        )
 
     train_np, val_np, test_np = split_generative_data(data, seed=args.seed)
     train = to_torch_data(train_np, device)
@@ -412,16 +478,30 @@ def main() -> None:
         shots=args.n_shots,
         seed=args.seed,
     ).to(device)
-    shape_model = QReservoirLayerShapeModel(
-        layer_sizes=actual_layer_sizes,
-        latent_dim=args.latent_dim,
-        n_qubits=args.n_qubits,
-        n_reservoir_layers=args.n_layers_reservoir,
-        hidden_dim=args.hidden_dim,
-        qml_device_name=qml_device_name,
-        shots=args.n_shots,
-        seed=args.seed + 100,
-    ).to(device)
+    if args.shape_model == "coordinate":
+        coord_dim = train["layer_coords"][0].shape[1]
+        shape_model = QReservoirCoordinateShapeModel(
+            layer_sizes=actual_layer_sizes,
+            coord_dim=coord_dim,
+            latent_dim=args.latent_dim,
+            n_qubits=args.n_qubits,
+            n_reservoir_layers=args.n_layers_reservoir,
+            hidden_dim=args.hidden_dim,
+            qml_device_name=qml_device_name,
+            shots=args.n_shots,
+            seed=args.seed + 100,
+        ).to(device)
+    else:
+        shape_model = QReservoirLayerShapeModel(
+            layer_sizes=actual_layer_sizes,
+            latent_dim=args.latent_dim,
+            n_qubits=args.n_qubits,
+            n_reservoir_layers=args.n_layers_reservoir,
+            hidden_dim=args.hidden_dim,
+            qml_device_name=qml_device_name,
+            shots=args.n_shots,
+            seed=args.seed + 100,
+        ).to(device)
 
     print("[model] quantum reservoir parameters are fixed buffers")
     print(f"  energy trainable reservoir params: {energy_model.block.trainable_quantum_parameter_count()}")

@@ -81,6 +81,8 @@ def load_showers(
     path: str,
     max_samples: int = 10_000,
     layer_sizes: Optional[List[int]] = None,
+    geometry=None,
+    n_events: Optional[int] = None,
     chunk_size: int = 1_000,
     eps: float = 1e-8,
 ) -> dict:
@@ -94,9 +96,15 @@ def load_showers(
     Returns a dictionary with raw showers, incident energies, per-layer arrays,
     layer energies, and normalized positive layer shapes.
     """
+    if n_events is not None and n_events > 0:
+        max_samples = n_events
+
     showers, incident_energies = load_hdf5(path, max_samples=max_samples, chunk_size=chunk_size)
 
-    if layer_sizes is None:
+    if geometry is not None:
+        geometry.validate(total_voxels=showers.shape[1])
+        layer_sizes = list(geometry.layer_sizes)
+    elif layer_sizes is None:
         layer_sizes = LAYER_SIZES["dataset_1"]
 
     layers = _split_layers(showers, layer_sizes)
@@ -112,7 +120,7 @@ def load_showers(
             shape[~non_empty] = 1.0 / layer.shape[1]
         normalized_layer_shapes.append(shape.astype(np.float32))
 
-    return {
+    result = {
         "showers": showers.astype(np.float32),
         "incident_energies": incident_energies.astype(np.float32),
         "layers": [layer.astype(np.float32) for layer in layers],
@@ -120,6 +128,18 @@ def load_showers(
         "normalized_layer_shapes": normalized_layer_shapes,
         "layer_sizes": [layer.shape[1] for layer in layers],
     }
+
+    if geometry is not None:
+        result.update(
+            {
+                "layer_coords": [coords.astype(np.float32) for coords in geometry.layer_coords],
+                "geometry_metadata": dict(geometry.metadata),
+                "bin_edges": geometry.bin_edges.astype(np.int64),
+                "relevant_layers": geometry.relevant_layers.astype(np.int64),
+            }
+        )
+
+    return result
 
 
 def make_toy_showers(
@@ -191,7 +211,7 @@ def split_generative_data(
     train_idx = indices[n_test + n_val :]
 
     def take(idx):
-        return {
+        subset = {
             "showers": data["showers"][idx],
             "incident_energies": data["incident_energies"][idx],
             "layers": [layer[idx] for layer in data["layers"]],
@@ -199,5 +219,9 @@ def split_generative_data(
             "normalized_layer_shapes": [shape[idx] for shape in data["normalized_layer_shapes"]],
             "layer_sizes": data["layer_sizes"],
         }
+        for key in ("layer_coords", "geometry_metadata", "bin_edges", "relevant_layers"):
+            if key in data:
+                subset[key] = data[key]
+        return subset
 
     return take(train_idx), take(val_idx), take(test_idx)

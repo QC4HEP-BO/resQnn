@@ -1,43 +1,43 @@
 # Quantum Reservoir Fast Calorimeter Generator
 
-Proof-of-concept generativo per FastCaloChallenge/CaloChallenge basato su:
+Proof-of-concept generativo per FastCaloChallenge e CaloChallenge basato su:
 
 ```text
 classical encoder -> fixed quantum reservoir -> classical decoder
 ```
 
-Il vecchio codice di particle classification e' stato rimosso. Questo progetto ora contiene solo la pipeline generativa.
-
-## Obiettivo Fisico
-
-Dato un evento condizionato dall'energia incidente `E_inc`, il modello genera una shower calorimetrica compatta. La fattorizzazione scelta e':
+La pipeline genera shower in due passi:
 
 ```text
-shower_layer_l = E_layer_l * normalized_shape_l
+1. E_inc + noise -> layer energies
+2. E_inc + E_layer + layer_id + noise -> normalized layer shape
 ```
 
-Separare energia per layer e shape per layer e' utile perche' il profilo longitudinale dell'energia e la distribuzione trasversa/voxelizzata hanno scale numeriche diverse. La rete energia impara le scale fisiche; la rete shape impara distribuzioni normalizzate sui voxel.
+Il vecchio codice di particle classification e stato rimosso. La repo ora e focalizzata sulla generazione.
 
-## Struttura Dati
+## Geometria CaloChallenge
 
-Il loader supporta file HDF5 in stile CaloChallenge/FastCaloChallenge con almeno:
+Per il modello coordinate-aware deve esistere localmente una cartella `geometry/` con file copiati dalla repo ufficiale CaloChallenge:
 
-- `incident_energies`: shape `(N, 1)`
-- `showers`: shape `(N, V)`
-
-Dataset 1 e' il caso minimo, con split default:
-
-```python
-dataset_1 = [288, 144]
+```text
+geometry/XMLHandler.py
+geometry/HighLevelFeatures.py
+geometry/binning_dataset_1_photons.xml
+geometry/binning_dataset_1_pions.xml
+geometry/binning_dataset_2.xml
+geometry/binning_dataset_3.xml
 ```
 
-Puoi cambiare la mappa voxel-layer con:
+Il progetto non scarica e non modifica questi file. La geometria viene letta dinamicamente da `XMLHandler.py` tramite `importlib.util`, senza assumere che `geometry/` sia un package Python.
 
-```bash
---layer-sizes 288,144
-```
+`calo_geometry.py` usa:
 
-Se non hai dati reali, usa `--demo`: genera un toy dataset calorimetrico positivo, sparso, con energie e shape normalizzate.
+- `XMLHandler.GetBinEdges()`
+- `XMLHandler.GetRelevantLayers()`
+- `XMLHandler.GetEtaPhiAllLayers()`
+- `r_edges`, `r_midvalue`, `alphaListPerLayer`, `nBinAlphaPerlayer`, `r_bins`, `a_bins`
+
+Il flattening voxel segue `XMLHandler.fill_r_a_lists`: loop esterno su alpha, loop interno su r. Questo mantiene coerenza con l ordine flattenato delle showers CaloChallenge.
 
 ## Preprocessing
 
@@ -48,52 +48,57 @@ E_layer[l] = sum_i voxel_energy[l, i]
 shape_layer[l, i] = voxel_energy[l, i] / (E_layer[l] + eps)
 ```
 
-Layer quasi vuoti sono gestiti con fallback uniforme per evitare NaN. Le loss usano trasformazioni stabili come `log1p(E)`.
+Layer quasi vuoti usano fallback uniforme per evitare NaN. Le loss usano `log1p(E)` per stabilita numerica.
 
-## Modulo Base
+Se `--shape-model coordinate` e selezionato, `load_showers` usa `geometry.layer_sizes` e valida che il numero totale di voxel della shower coincida con la geometria XML.
 
-Il blocco riutilizzabile e' `EncoderQReservoirDecoder` in `models/generative.py`.
+## Coordinate Voxel
 
-```text
-conditioning fisico + noise
-        -> encoder classico trainabile
-        -> angoli in [0, pi]
-        -> reservoir PennyLane fisso/random
-        -> misure <Z_i>
-        -> decoder classico trainabile
-```
-
-Il reservoir usa `AngleEmbedding`, rotazioni `RX/RZ/RX`, entanglement `CZ` a ring e misura aspettazioni `<Z_i>`. I parametri random del circuito sono PyTorch buffers, non `nn.Parameter`, quindi non vengono addestrati.
-
-## Modelli Generativi
-
-Energia per layer:
+Sono supportate due rappresentazioni:
 
 ```text
-input  = [log1p(E_inc), z_energy]
-output = E_layers
+--geometry-coordinates alpharz
+    sin_alpha, cos_alpha, r_norm, z_norm, layer_norm
+
+--geometry-coordinates etaphi_rz
+    eta_norm, sin_phi, cos_phi, r_norm, z_norm, layer_norm
 ```
 
-Il modello `QReservoirLayerEnergyModel` predice:
+Le variabili angolari periodiche usano sin/cos, non il valore grezzo.
+
+`z_norm` di default e una coordinata longitudinale normalizzata derivata dall ordine dei relevant layers CaloChallenge. Non e necessariamente il vero z detector in mm. Se hai un file JSON con centri z fisici puoi passare:
+
+```bash
+--layer-z-file layer_z.json
+```
+
+con formato:
+
+```json
+{"z_centers": [0.0, 1.0, 2.0]}
+```
+
+## Modelli
+
+Il blocco riutilizzabile e `EncoderQReservoirDecoder` in `models/generative.py`:
 
 ```text
-visible_fraction = sigmoid(...)
-layer_fractions  = softmax(...)
-E_layers         = E_inc * visible_fraction * layer_fractions
+conditioning + noise -> encoder classico -> angoli [0, pi]
+angoli -> reservoir PennyLane fisso -> <Z_i>
+<Z_i> -> decoder classico -> output
 ```
 
-Shape per layer:
+Il reservoir usa `AngleEmbedding`, rotazioni `RX/RZ/RX`, entanglement `CZ` a ring e misura aspettazioni `<Z_i>`. I parametri random del reservoir sono buffer PyTorch, non parametri trainabili.
 
-```text
-input  = [log1p(E_inc), log1p(E_layer), layer_id, z_shape]
-output = normalized_shape_layer
-```
+Modelli disponibili:
 
-Il modello `QReservoirLayerShapeModel` usa un blocco Encoder-QReservoir-Decoder per layer e applica softmax sui voxel, quindi `sum_i shape_i = 1`.
+- `QReservoirLayerEnergyModel`: genera energie positive per layer con visible fraction e softmax sulle frazioni layer.
+- `QReservoirLayerShapeModel`: baseline flat, genera un vettore anonimo per layer.
+- `QReservoirCoordinateShapeModel`: genera score voxel-wise da feature quantistiche + coordinate XML, poi softmax sui voxel del layer.
 
 ## Installazione
 
-Su EOS/CPU e' consigliata la wheel CPU-only di PyTorch:
+Su EOS e CPU e consigliata la wheel CPU-only di PyTorch:
 
 ```bash
 python -m venv /eos/home-m/matteo/venvs/venv_resQ
@@ -102,118 +107,142 @@ python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2
 python -m pip install -r requirements.txt
 ```
 
-## Test Rapido
+## Dump Geometria
 
 ```bash
-python tests/test_generative_smoke.py
+python dump_geometry.py \
+--geometry-dir geometry \
+--dataset dataset_1_photons \
+--geometry-coordinates alpharz \
+--output-dir geometry_dumps
 ```
 
-Controlla:
+Output:
 
-- dimensioni dei tensori
-- energie positive
-- frazioni layer che sommano a 1
-- shape layer che sommano a 1
-- shower generata con dimensione corretta
-- assenza di NaN/Inf
-- reservoir senza parametri addestrabili
+- `geometry_summary.json`
+- `geometry_arrays.npz`
+- `layer_sizes.txt`
 
-## Training Toy
-
-```bash
-python train_generative.py \
-    --demo \
-    --max-samples 64 \
-    --epochs 1 \
-    --batch-size 8 \
-    --n-qubits 4 \
-    --n-layers-reservoir 1 \
-    --latent-dim 2 \
-    --hidden-dim 16 \
-    --output-dir results_demo
-```
-
-## Training Su Dataset 1
+## Training Flat
 
 ```bash
 python train_generative.py \
-    --data-path dataset_1_photons_1.hdf5 \
-    --backend simulation \
-    --n-qubits 16 \
-    --n-layers-reservoir 4 \
-    --latent-dim 4 \
-    --max-samples 512 \
-    --epochs 20 \
-    --batch-size 32 \
-    --output-dir results_generative
+--data-path /eos/home-m/matteo/FastCalo/FastCaloChallenge/input/dataset1/dataset_1_pions_1.hdf5 \
+--backend simulation \
+--nEv 500 \
+--shape-model flat \
+--layer-sizes dataset_1 \
+--n-qubits 16 \
+--n-layers-reservoir 4 \
+--latent-dim 4 \
+--hidden-dim 16 \
+--epochs 20 \
+--batch-size 32 \
+--output-dir results_flat
 ```
 
-Puoi allenare solo una parte:
+## Training Coordinate-Aware
+
+
+### Smoke Quick Test
 
 ```bash
-python train_generative.py --demo --stage energy
-python train_generative.py --demo --stage shape
+python train_generative.py \
+--data-path /eos/home-m/matteo/FastCalo/FastCaloChallenge/input/dataset1/dataset_1_pions_1.hdf5 \
+--dataset dataset_1_pions \
+--geometry-dir geometry \
+--geometry-coordinates alpharz \
+--shape-model coordinate \
+--dump-geometry \
+--nEv 10 \
+--backend simulation \
+--n-qubits 4 \
+--n-layers-reservoir 1 \
+--latent-dim 2 \
+--hidden-dim 4 \
+--epochs 1 \
+--batch-size 8 \
+--output-dir output/results_coord
 ```
 
-## Output
 
-Lo script salva:
+### Interactive Test
 
-- `energy_model.pt`
-- `shape_model.pt`
-- `checkpoint.pt`
-- `generated_showers.hdf5`
-- `metrics.json`
-- plot di validazione
+```bash
+python train_generative.py \
+--data-path /eos/home-m/matteo/FastCalo/FastCaloChallenge/input/dataset1/dataset_1_pions_1.hdf5 \
+--dataset dataset_1_pions \
+--geometry-dir geometry \
+--geometry-coordinates alpharz \
+--shape-model coordinate \
+--dump-geometry \
+--nEv 100 \
+--backend simulation \
+--n-qubits 8 \
+--n-layers-reservoir 3 \
+--latent-dim 2 \
+--hidden-dim 8 \
+--epochs 20 \
+--batch-size 32 \
+--output-dir output/results_coord_3ly_8q
+```
 
-Il file HDF5 generato contiene:
+### Full Run
+
+```bash
+python train_generative.py \
+--data-path /eos/home-m/matteo/FastCalo/FastCaloChallenge/input/dataset1/dataset_1_pions_1.hdf5 \
+--dataset dataset_1_pions \
+--geometry-dir geometry \
+--geometry-coordinates alpharz \
+--shape-model coordinate \
+--dump-geometry \
+--nEv 5000 \
+--backend simulation \
+--n-qubits 16 \
+--n-layers-reservoir 4 \
+--latent-dim 4 \
+--hidden-dim 16 \
+--epochs 100 \
+--batch-size 32 \
+--output-dir results_coord
+```
+
+`--nEv` e `--n-events` sono alias. Se il valore e maggiore di zero, sovrascrive `--max-samples`.
+
+## Output HDF5
+
+Il file `generated_showers.hdf5` contiene:
 
 - `incident_energies`
 - `generated_showers`
 - `generated_layer_energies`
 - `showers` come alias compatibile
 
-## Metriche
+## Test
 
-Metriche numeriche:
+```bash
+python tests/test_generative_smoke.py
+python tests/test_geometry.py
+```
 
-- MSE su energia totale depositata
-- MSE su `log1p(E_total)`
-- MSE su `log1p(E_layers)`
-- MAE sulle frazioni di energia per layer
-- MAE sul numero di voxel attivi
-
-Plot:
-
-- `incident_vs_total_energy.png`
-- `total_energy_hist.png`
-- `layer_energy_fractions.png`
-- `voxel_energy_log_hist.png`
-- `active_voxels.png`
+I test controllano parsing XML, coordinate modes, dump geometria, override `--nEv`, shape normalizzate e assenza di parametri quantistici trainabili.
 
 ## Hardware Awareness
 
-Il training normale usa `default.qubit`. Il design e' hardware-aware perche':
+Il training normale usa `default.qubit`. Il design resta hardware-aware:
 
 - `n_qubits <= 20`
 - `n_layers_reservoir <= 15`
-- circuito fisso, nessun parametro quantistico trainato
 - gate semplici: `RX`, `RZ`, `CZ`
+- reservoir fisso, nessun parametro quantistico trainato
 
-Training diretto su hardware reale e' intenzionalmente disabilitato: sarebbe troppo lento. Il passo successivo realistico e' precomputare feature reservoir su piccoli campioni shot-based o hardware e confrontarle con la simulazione.
+Training diretto su hardware reale e disabilitato intenzionalmente. Il percorso realistico e precomputare feature reservoir su piccoli campioni shot-based o hardware.
 
-## File Principali
+## Limiti
 
-- `loader.py`: HDF5, split layer, energia per layer, shape normalizzate, toy data
-- `models/generative.py`: `EncoderQReservoirDecoder`, energy model, shape model, loss e sampling
-- `train_generative.py`: training energia, training shape, generazione, metriche, output
-- `reservoir.py`: reservoir PennyLane fisso standalone, utile come riferimento
-- `tests/test_generative_smoke.py`: controlli minimi
-
-## Limiti Del Prototipo
-
-- Non compete con flows/diffusion.
-- La geometria layer e' flat; non usa ancora eta/phi reali.
-- Le shape sono generate con softmax, quindi non modellano esplicitamente occupancy discreta.
+- Non compete con flows o diffusion.
+- La geometria XML e usata come coordinate per voxel, ma non modella ancora occupancy discreta.
+- `z_norm` e normalizzato dall ordine layer salvo `--layer-z-file`.
 - Le chiamate PennyLane dentro PyTorch sono corrette ma lente per dataset grandi.
-- Per studi seri serve caching delle feature, compressione geometrica e metriche fisiche piu' ricche.
+- Per studi seri servono caching, metriche fisiche piu ricche e validazione contro distribuzioni CaloChallenge ufficiali.
