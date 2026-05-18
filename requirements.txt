@@ -1,0 +1,13 @@
+pennylane>=0.36.0,<0.40.0
+pennylane-lightning>=0.36.0,<0.40.0
+autoray>=0.6.11,<0.8.0
+# HARDWARE NOTE: uncomment for IBM Quantum execution
+# pennylane-qiskit>=0.36.0
+# qiskit-ibm-runtime>=0.20.0
+numpy>=1.24.0
+h5py>=3.9.0
+# CPU-only install recommended on EOS:
+# python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.0.0,<2.4"
+torch>=2.0.0,<2.4
+matplotlib>=3.7.0
+tqdm>=4.65.0

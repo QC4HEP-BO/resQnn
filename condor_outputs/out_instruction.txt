@@ -1,0 +1,6 @@
+#placeholder for git
+
+put here your condor out file if you please. 
+
+Enjoy!
+MF

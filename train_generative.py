@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""
+train_generative.py — QRNN/QRC proof-of-concept for fast calorimeter simulation.
+
+This entry point trains a conditional generative model:
+  E_inc + z_E -> EncoderQReservoirDecoder -> layer energies
+  E_inc + E_layer_l + layer_id + z_l -> EncoderQReservoirDecoder -> shape_l
+  E_layer_l * shape_l -> generated voxel energies
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+import h5py
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+import torch.nn.functional as F
+from tqdm import tqdm
+
+from loader import LAYER_SIZES, load_showers, make_toy_showers, split_generative_data
+from models.generative import (
+    QReservoirLayerEnergyModel,
+    QReservoirLayerShapeModel,
+    layer_energy_loss,
+    reconstruct_showers,
+    sample_full_shower,
+    shape_cross_entropy,
+)
+
+
+def parse_layer_sizes(value: str) -> List[int]:
+    if value in LAYER_SIZES:
+        return LAYER_SIZES[value]
+    return [int(x.strip()) for x in value.split(",") if x.strip()]
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Generative QRNN/QRC calorimeter prototype",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument("--data-path", type=str, default=None, help="CaloChallenge photon HDF5 file.")
+    p.add_argument("--demo", action="store_true", help="Use synthetic calorimeter-like data.")
+    p.add_argument("--max-samples", type=int, default=512)
+    p.add_argument("--layer-sizes", type=str, default="dataset_1", help="dataset_1, dataset_1_pions, or comma list.")
+    p.add_argument("--backend", choices=["simulation", "lightning", "ibmq"], default="simulation")
+    p.add_argument("--ibmq-backend", type=str, default="ibm_nairobi")
+    p.add_argument("--ibmq-token", type=str, default=None)
+    p.add_argument("--n-qubits", type=int, default=16)
+    p.add_argument("--n-layers-reservoir", type=int, default=4)
+    p.add_argument("--n-shots", type=int, default=None)
+    p.add_argument("--latent-dim", type=int, default=4)
+    p.add_argument("--hidden-dim", type=int, default=64)
+    p.add_argument("--stage", choices=["both", "energy", "shape"], default="both")
+    p.add_argument("--epochs", type=int, default=10)
+    p.add_argument("--batch-size", type=int, default=32)
+    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--output-dir", type=str, default="results_generative")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--lambda-voxel", type=float, default=0.2)
+    p.add_argument("--eval-samples", type=int, default=128)
+    return p.parse_args()
+
+
+def set_seed(seed: int) -> None:
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+
+def to_torch_data(data: Dict, device: torch.device) -> Dict:
+    return {
+        "showers": torch.tensor(data["showers"], dtype=torch.float32, device=device),
+        "incident_energies": torch.tensor(data["incident_energies"], dtype=torch.float32, device=device),
+        "layer_energies": torch.tensor(data["layer_energies"], dtype=torch.float32, device=device),
+        "normalized_layer_shapes": [
+            torch.tensor(shape, dtype=torch.float32, device=device)
+            for shape in data["normalized_layer_shapes"]
+        ],
+        "layer_sizes": data["layer_sizes"],
+    }
+
+
+def batch_indices(n_samples: int, batch_size: int, rng: np.random.Generator) -> List[np.ndarray]:
+    indices = rng.permutation(n_samples)
+    return [indices[i : i + batch_size] for i in range(0, n_samples, batch_size)]
+
+
+def save_hdf5(
+    path: Path,
+    incident_energy: np.ndarray,
+    generated_showers: np.ndarray,
+    generated_layer_energies: np.ndarray,
+) -> None:
+    with h5py.File(path, "w") as f:
+        f.create_dataset("incident_energies", data=incident_energy.reshape(-1, 1).astype(np.float32))
+        f.create_dataset("generated_showers", data=generated_showers.astype(np.float32))
+        f.create_dataset("generated_layer_energies", data=generated_layer_energies.astype(np.float32))
+        # Compatibility alias for CaloChallenge-like readers expecting "showers".
+        f.create_dataset("showers", data=generated_showers.astype(np.float32))
+
+
+def plot_validation(
+    out_dir: Path,
+    incident: np.ndarray,
+    showers_true: np.ndarray,
+    showers_hat: np.ndarray,
+    layer_e_true: np.ndarray,
+    layer_e_hat: np.ndarray,
+) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    total_true = layer_e_true.sum(axis=1)
+    total_hat = layer_e_hat.sum(axis=1)
+    frac_true = layer_e_true / np.clip(total_true[:, None], 1e-8, None)
+    frac_hat = layer_e_hat / np.clip(total_hat[:, None], 1e-8, None)
+
+    plt.figure(figsize=(6, 5))
+    plt.scatter(incident, total_true, s=10, alpha=0.5, label="true")
+    plt.scatter(incident, total_hat, s=10, alpha=0.5, label="generated")
+    plt.xscale("log")
+    plt.yscale("log")
+    plt.xlabel("Incident energy")
+    plt.ylabel("Total deposited energy")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(out_dir / "incident_vs_total_energy.png", dpi=160)
+    plt.close()
+
+    plt.figure(figsize=(6, 5))
+    bins = np.linspace(np.log1p(np.concatenate([total_true, total_hat])).min(), np.log1p(np.concatenate([total_true, total_hat])).max(), 50)
+    plt.hist(np.log1p(total_true), bins=bins, alpha=0.6, density=True, label="true")
+    plt.hist(np.log1p(total_hat), bins=bins, alpha=0.6, density=True, label="generated")
+    plt.xlabel("log1p(total deposited energy)")
+    plt.ylabel("density")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(out_dir / "total_energy_hist.png", dpi=160)
+    plt.close()
+
+    plt.figure(figsize=(7, 4))
+    x = np.arange(layer_e_true.shape[1])
+    plt.errorbar(x - 0.05, frac_true.mean(axis=0), yerr=frac_true.std(axis=0), fmt="o", label="true")
+    plt.errorbar(x + 0.05, frac_hat.mean(axis=0), yerr=frac_hat.std(axis=0), fmt="o", label="generated")
+    plt.xlabel("Layer")
+    plt.ylabel("Layer energy fraction")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(out_dir / "layer_energy_fractions.png", dpi=160)
+    plt.close()
+
+    positive_true = showers_true[showers_true > 0]
+    positive_hat = showers_hat[showers_hat > 0]
+    plt.figure(figsize=(6, 5))
+    bins = np.linspace(
+        np.log10(np.clip(np.concatenate([positive_true, positive_hat]), 1e-8, None)).min(),
+        np.log10(np.clip(np.concatenate([positive_true, positive_hat]), 1e-8, None)).max(),
+        60,
+    )
+    plt.hist(np.log10(np.clip(positive_true, 1e-8, None)), bins=bins, alpha=0.6, density=True, label="true")
+    plt.hist(np.log10(np.clip(positive_hat, 1e-8, None)), bins=bins, alpha=0.6, density=True, label="generated")
+    plt.xlabel("log10(voxel energy)")
+    plt.ylabel("density")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(out_dir / "voxel_energy_log_hist.png", dpi=160)
+    plt.close()
+
+    plt.figure(figsize=(6, 5))
+    plt.hist((showers_true > 1e-6).sum(axis=1), bins=40, alpha=0.6, density=True, label="true")
+    plt.hist((showers_hat > 1e-6).sum(axis=1), bins=40, alpha=0.6, density=True, label="generated")
+    plt.xlabel("Active voxels")
+    plt.ylabel("density")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(out_dir / "active_voxels.png", dpi=160)
+    plt.close()
+
+
+def backend_to_qml_device(backend: str) -> str:
+    if backend == "simulation":
+        return "default.qubit"
+    if backend == "lightning":
+        return "lightning.qubit"
+    if backend == "ibmq":
+        raise ValueError(
+            "Direct hardware training is intentionally disabled. Use simulation "
+            "for training, then run small shot-based or hardware validation jobs."
+        )
+    raise ValueError(f"Unknown backend: {backend}")
+
+
+@torch.no_grad()
+def evaluate_energy_model(
+    model: QReservoirLayerEnergyModel,
+    data: Dict,
+    args: argparse.Namespace,
+    device: torch.device,
+) -> Dict[str, float]:
+    n = min(args.eval_samples, data["incident_energies"].shape[0])
+    incident = data["incident_energies"][:n]
+    true_layers = data["layer_energies"][:n]
+    noise = torch.randn(n, args.latent_dim, device=device)
+    pred_layers = model(incident, noise)
+    _, parts = layer_energy_loss(true_layers, pred_layers)
+    return {"energy_" + key: value for key, value in parts.items()}
+
+
+def train_layer_energy_model(
+    model: QReservoirLayerEnergyModel,
+    train: Dict,
+    val: Dict,
+    args: argparse.Namespace,
+    device: torch.device,
+    out_dir: Path,
+) -> List[Dict[str, float]]:
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    rng = np.random.default_rng(args.seed)
+    history = []
+
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        parts_epoch = []
+        for idx in tqdm(
+            batch_indices(train["incident_energies"].shape[0], args.batch_size, rng),
+            desc=f"energy {epoch}/{args.epochs}",
+            unit="batch",
+        ):
+            idx_t = torch.tensor(idx, dtype=torch.long, device=device)
+            incident = train["incident_energies"][idx_t]
+            true_layers = train["layer_energies"][idx_t]
+            noise = torch.randn(len(idx), args.latent_dim, device=device)
+
+            pred_layers = model(incident, noise)
+            loss, parts = layer_energy_loss(true_layers, pred_layers)
+
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            parts_epoch.append(parts)
+
+        mean_parts = {key: float(np.mean([p[key] for p in parts_epoch])) for key in parts_epoch[0]}
+        mean_parts.update(evaluate_energy_model(model, val, args, device))
+        mean_parts["epoch"] = epoch
+        history.append(mean_parts)
+        print(
+            f"[energy epoch {epoch}] loss={mean_parts['loss']:.4f} "
+            f"val_log_layer={mean_parts['energy_log_layer']:.4f}"
+        )
+
+        torch.save(model.state_dict(), out_dir / "energy_model.pt")
+
+    return history
+
+
+@torch.no_grad()
+def evaluate_shape_model(
+    model: QReservoirLayerShapeModel,
+    data: Dict,
+    args: argparse.Namespace,
+    device: torch.device,
+) -> Dict[str, float]:
+    n = min(args.eval_samples, data["incident_energies"].shape[0])
+    incident = data["incident_energies"][:n]
+    true_layers = data["layer_energies"][:n]
+    true_shapes = [shape[:n] for shape in data["normalized_layer_shapes"]]
+    noise = torch.randn(n, len(model.layer_sizes), args.latent_dim, device=device)
+    pred_shapes = model(incident, true_layers, noise)
+    losses = [
+        shape_cross_entropy(true_shapes[layer_idx], pred_shapes[layer_idx])
+        for layer_idx in range(len(model.layer_sizes))
+    ]
+    return {"shape_ce": float(torch.stack(losses).mean().cpu())}
+
+
+def train_layer_shape_model(
+    model: QReservoirLayerShapeModel,
+    train: Dict,
+    val: Dict,
+    args: argparse.Namespace,
+    device: torch.device,
+    out_dir: Path,
+) -> List[Dict[str, float]]:
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    rng = np.random.default_rng(args.seed + 17)
+    n_layers = len(model.layer_sizes)
+    history = []
+
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        parts_epoch = []
+        for idx in tqdm(
+            batch_indices(train["incident_energies"].shape[0], args.batch_size, rng),
+            desc=f"shape {epoch}/{args.epochs}",
+            unit="batch",
+        ):
+            idx_t = torch.tensor(idx, dtype=torch.long, device=device)
+            incident = train["incident_energies"][idx_t]
+            showers_true = train["showers"][idx_t]
+            true_layers = train["layer_energies"][idx_t]
+            true_shapes = [shape[idx_t] for shape in train["normalized_layer_shapes"]]
+            noise = torch.randn(len(idx), n_layers, args.latent_dim, device=device)
+
+            pred_shapes = model(incident, true_layers, noise)
+            ce_loss = torch.stack(
+                [
+                    shape_cross_entropy(true_shapes[layer_idx], pred_shapes[layer_idx])
+                    for layer_idx in range(n_layers)
+                ]
+            ).mean()
+            showers_hat = reconstruct_showers(true_layers, pred_shapes)
+            voxel_loss = F.mse_loss(torch.log1p(showers_hat), torch.log1p(showers_true))
+            loss = ce_loss + args.lambda_voxel * voxel_loss
+
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            parts_epoch.append(
+                {
+                    "loss": float(loss.detach().cpu()),
+                    "shape_ce": float(ce_loss.detach().cpu()),
+                    "voxel": float(voxel_loss.detach().cpu()),
+                }
+            )
+
+        mean_parts = {key: float(np.mean([p[key] for p in parts_epoch])) for key in parts_epoch[0]}
+        mean_parts.update({"val_" + k: v for k, v in evaluate_shape_model(model, val, args, device).items()})
+        mean_parts["epoch"] = epoch
+        history.append(mean_parts)
+        print(
+            f"[shape epoch {epoch}] loss={mean_parts['loss']:.4f} "
+            f"val_shape_ce={mean_parts['val_shape_ce']:.4f}"
+        )
+
+        torch.save(model.state_dict(), out_dir / "shape_model.pt")
+
+    return history
+
+
+@torch.no_grad()
+def evaluate_generator(
+    energy_model: QReservoirLayerEnergyModel,
+    shape_model: QReservoirLayerShapeModel,
+    data: Dict,
+    args: argparse.Namespace,
+    device: torch.device,
+) -> Tuple[Dict[str, float], np.ndarray, np.ndarray]:
+    n = min(args.eval_samples, data["showers"].shape[0])
+    incident = data["incident_energies"][:n]
+    showers_true = data["showers"][:n]
+    layer_e_true = data["layer_energies"][:n]
+    showers_hat, layer_e_hat, _ = sample_full_shower(
+        energy_model, shape_model, incident, args.latent_dim, device
+    )
+    eps = 1e-8
+    total_true = layer_e_true.sum(dim=1)
+    total_hat = layer_e_hat.sum(dim=1)
+    frac_true = layer_e_true / total_true.clamp_min(eps).unsqueeze(1)
+    frac_hat = layer_e_hat / total_hat.clamp_min(eps).unsqueeze(1)
+    metrics = {
+        "mse_total": float(F.mse_loss(total_hat, total_true).cpu()),
+        "log1p_mse_total": float(F.mse_loss(torch.log1p(total_hat), torch.log1p(total_true)).cpu()),
+        "log1p_mse_layer": float(F.mse_loss(torch.log1p(layer_e_hat), torch.log1p(layer_e_true)).cpu()),
+        "mae_layer_fractions": float(torch.mean(torch.abs(frac_hat - frac_true)).cpu()),
+        "active_voxel_mae": float(
+            torch.abs((showers_hat > 1e-6).float().sum(dim=1) - (showers_true > 1e-6).float().sum(dim=1)).mean().cpu()
+        ),
+    }
+    return metrics, showers_hat.cpu().numpy(), layer_e_hat.cpu().numpy()
+
+
+def main() -> None:
+    args = parse_args()
+    set_seed(args.seed)
+    device = torch.device("cpu")
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    layer_sizes = parse_layer_sizes(args.layer_sizes)
+    if args.demo or args.data_path is None:
+        print("[data] using synthetic photon-like showers")
+        data = make_toy_showers(args.max_samples, layer_sizes=layer_sizes, seed=args.seed)
+    else:
+        print(f"[data] loading {args.data_path}")
+        data = load_showers(args.data_path, max_samples=args.max_samples, layer_sizes=layer_sizes)
+
+    train_np, val_np, test_np = split_generative_data(data, seed=args.seed)
+    train = to_torch_data(train_np, device)
+    val = to_torch_data(val_np, device)
+    test = to_torch_data(test_np, device)
+    actual_layer_sizes = data["layer_sizes"]
+    n_layers = len(actual_layer_sizes)
+    if actual_layer_sizes != layer_sizes:
+        print(
+            "[data] effective layer sizes differ from requested split: "
+            f"requested={layer_sizes}, effective={actual_layer_sizes}"
+        )
+
+    qml_device_name = backend_to_qml_device(args.backend)
+    print("[model] building EncoderQReservoirDecoder energy and shape models")
+    energy_model = QReservoirLayerEnergyModel(
+        n_layers=n_layers,
+        latent_dim=args.latent_dim,
+        n_qubits=args.n_qubits,
+        n_reservoir_layers=args.n_layers_reservoir,
+        hidden_dim=args.hidden_dim,
+        qml_device_name=qml_device_name,
+        shots=args.n_shots,
+        seed=args.seed,
+    ).to(device)
+    shape_model = QReservoirLayerShapeModel(
+        layer_sizes=actual_layer_sizes,
+        latent_dim=args.latent_dim,
+        n_qubits=args.n_qubits,
+        n_reservoir_layers=args.n_layers_reservoir,
+        hidden_dim=args.hidden_dim,
+        qml_device_name=qml_device_name,
+        shots=args.n_shots,
+        seed=args.seed + 100,
+    ).to(device)
+
+    print("[model] quantum reservoir parameters are fixed buffers")
+    print(f"  energy trainable reservoir params: {energy_model.block.trainable_quantum_parameter_count()}")
+    print(f"  shape trainable reservoir params:  {shape_model.blocks[0].trainable_quantum_parameter_count()}")
+
+    t0 = time.perf_counter()
+    history = {}
+    if args.stage in ("both", "energy"):
+        history["energy"] = train_layer_energy_model(energy_model, train, val, args, device, out_dir)
+    if args.stage in ("both", "shape"):
+        history["shape"] = train_layer_shape_model(shape_model, train, val, args, device, out_dir)
+
+    torch.save(
+        {
+            "energy_model": energy_model.state_dict(),
+            "shape_model": shape_model.state_dict(),
+            "args": vars(args),
+            "layer_sizes": actual_layer_sizes,
+        },
+        out_dir / "checkpoint.pt",
+    )
+
+    metrics, generated_showers, generated_layer_e = evaluate_generator(
+        energy_model, shape_model, test, args, device
+    )
+    print("[test metrics]")
+    for key, value in metrics.items():
+        print(f"  {key}: {value:.6g}")
+
+    incident_np = test["incident_energies"][: generated_showers.shape[0]].cpu().numpy()
+    true_showers = test["showers"][: generated_showers.shape[0]].cpu().numpy()
+    true_layer_e = test["layer_energies"][: generated_showers.shape[0]].cpu().numpy()
+    save_hdf5(out_dir / "generated_showers.hdf5", incident_np, generated_showers, generated_layer_e)
+    plot_validation(out_dir, incident_np, true_showers, generated_showers, true_layer_e, generated_layer_e)
+
+    with open(out_dir / "metrics.json", "w", encoding="utf-8") as f:
+        json.dump({"history": history, "test": metrics, "seconds": time.perf_counter() - t0}, f, indent=2)
+
+    print(f"[done] outputs saved in {out_dir}")
+
+
+if __name__ == "__main__":
+    main()

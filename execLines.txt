@@ -1,0 +1,12 @@
+
+
+python train_generative.py \
+    --data-path /eos/home-m/matteo/FastCalo/FastCaloChallenge/input/dataset1/dataset_1_pions_1.hdf5 \
+    --backend simulation \
+    --n-qubits 6 \
+    --n-layers-reservoir 3 \
+    --latent-dim 3 \
+    --max-samples 512 \
+    --epochs 20 \
+    --batch-size 32 \
+    --output-dir output/results_generative
