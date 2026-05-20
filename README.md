@@ -138,7 +138,7 @@ python train_generative.py \
 --hidden-dim 16 \
 --epochs 20 \
 --batch-size 32 \
---output-dir results_flat
+--output-dir output/results_flat
 ```
 
 ## Training Coordinate-Aware
@@ -178,7 +178,7 @@ python train_generative.py \
 --dump-geometry \
 --nEv 100 \
 --backend simulation \
---n-qubits 8 \
+--n-qubits 6 \
 --n-layers-reservoir 3 \
 --latent-dim 2 \
 --hidden-dim 8 \

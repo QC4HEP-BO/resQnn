@@ -76,6 +76,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--output-dir", type=str, default="results_generative")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--lambda-voxel", type=float, default=0.2)
+    p.add_argument("--energy-noise-scale", type=float, default=1.0, help="Std multiplier for z_energy during training and sampling.")
+    p.add_argument("--shape-noise-scale", type=float, default=1.0, help="Std multiplier for z_shape during training and sampling.")
+    p.add_argument("--energy-sampling-sigma", type=float, default=0.0, help="Optional log-normal jitter applied to generated layer energies at sampling time.")
+    p.add_argument("--shape-temperature", type=float, default=1.0, help="Sampling temperature for normalized shape probabilities. <1 sharper, >1 flatter.")
+    p.add_argument("--active-threshold-rel", type=float, default=1e-3, help="Relative active-voxel threshold times event mean voxel energy.")
+    p.add_argument("--active-threshold-abs", type=float, default=1e-8, help="Absolute floor for active-voxel threshold.")
     p.add_argument("--eval-samples", type=int, default=128)
     return p.parse_args()
 
@@ -128,6 +134,18 @@ def save_hdf5(
         f.create_dataset("showers", data=generated_showers.astype(np.float32))
 
 
+def active_voxel_counts_np(showers: np.ndarray, rel_threshold: float, abs_threshold: float) -> np.ndarray:
+    mean_energy = showers.sum(axis=1, keepdims=True) / max(showers.shape[1], 1)
+    threshold = np.maximum(abs_threshold, rel_threshold * mean_energy)
+    return (showers > threshold).sum(axis=1)
+
+
+def active_voxel_counts_torch(showers: torch.Tensor, rel_threshold: float, abs_threshold: float) -> torch.Tensor:
+    mean_energy = showers.sum(dim=1, keepdim=True) / max(showers.shape[1], 1)
+    threshold = torch.clamp(rel_threshold * mean_energy, min=abs_threshold)
+    return (showers > threshold).float().sum(dim=1)
+
+
 def plot_validation(
     out_dir: Path,
     incident: np.ndarray,
@@ -135,6 +153,8 @@ def plot_validation(
     showers_hat: np.ndarray,
     layer_e_true: np.ndarray,
     layer_e_hat: np.ndarray,
+    active_threshold_rel: float = 1e-3,
+    active_threshold_abs: float = 1e-8,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     total_true = layer_e_true.sum(axis=1)
@@ -193,9 +213,14 @@ def plot_validation(
     plt.savefig(out_dir / "voxel_energy_log_hist.png", dpi=160)
     plt.close()
 
+    active_true = active_voxel_counts_np(showers_true, active_threshold_rel, active_threshold_abs)
+    active_hat = active_voxel_counts_np(showers_hat, active_threshold_rel, active_threshold_abs)
+    lo = int(min(active_true.min(), active_hat.min()))
+    hi = int(max(active_true.max(), active_hat.max()))
+    bins = np.arange(lo - 0.5, hi + 1.5, 1.0)
     plt.figure(figsize=(6, 5))
-    plt.hist((showers_true > 1e-6).sum(axis=1), bins=40, alpha=0.6, density=True, label="true")
-    plt.hist((showers_hat > 1e-6).sum(axis=1), bins=40, alpha=0.6, density=True, label="generated")
+    plt.hist(active_true, bins=bins, alpha=0.6, density=True, label="true")
+    plt.hist(active_hat, bins=bins, alpha=0.6, density=True, label="generated")
     plt.xlabel("Active voxels")
     plt.ylabel("density")
     plt.legend()
@@ -227,7 +252,7 @@ def evaluate_energy_model(
     n = min(args.eval_samples, data["incident_energies"].shape[0])
     incident = data["incident_energies"][:n]
     true_layers = data["layer_energies"][:n]
-    noise = torch.randn(n, args.latent_dim, device=device)
+    noise = args.energy_noise_scale * torch.randn(n, args.latent_dim, device=device)
     pred_layers = model(incident, noise)
     _, parts = layer_energy_loss(true_layers, pred_layers)
     return {"energy_" + key: value for key, value in parts.items()}
@@ -256,7 +281,7 @@ def train_layer_energy_model(
             idx_t = torch.tensor(idx, dtype=torch.long, device=device)
             incident = train["incident_energies"][idx_t]
             true_layers = train["layer_energies"][idx_t]
-            noise = torch.randn(len(idx), args.latent_dim, device=device)
+            noise = args.energy_noise_scale * torch.randn(len(idx), args.latent_dim, device=device)
 
             pred_layers = model(incident, noise)
             loss, parts = layer_energy_loss(true_layers, pred_layers)
@@ -291,7 +316,7 @@ def evaluate_shape_model(
     incident = data["incident_energies"][:n]
     true_layers = data["layer_energies"][:n]
     true_shapes = [shape[:n] for shape in data["normalized_layer_shapes"]]
-    noise = torch.randn(n, len(model.layer_sizes), args.latent_dim, device=device)
+    noise = args.shape_noise_scale * torch.randn(n, len(model.layer_sizes), args.latent_dim, device=device)
     if args.shape_model == "coordinate":
         pred_shapes = model(incident, true_layers, noise, data["layer_coords"])
     else:
@@ -329,7 +354,7 @@ def train_layer_shape_model(
             showers_true = train["showers"][idx_t]
             true_layers = train["layer_energies"][idx_t]
             true_shapes = [shape[idx_t] for shape in train["normalized_layer_shapes"]]
-            noise = torch.randn(len(idx), n_layers, args.latent_dim, device=device)
+            noise = args.shape_noise_scale * torch.randn(len(idx), n_layers, args.latent_dim, device=device)
 
             if args.shape_model == "coordinate":
                 pred_shapes = model(incident, true_layers, noise, train["layer_coords"])
@@ -384,11 +409,28 @@ def evaluate_generator(
     layer_e_true = data["layer_energies"][:n]
     if args.shape_model == "coordinate":
         showers_hat, layer_e_hat, _ = sample_full_shower_coordinate(
-            energy_model, shape_model, incident, args.latent_dim, data["layer_coords"], device
+            energy_model,
+            shape_model,
+            incident,
+            args.latent_dim,
+            data["layer_coords"],
+            device,
+            energy_noise_scale=args.energy_noise_scale,
+            shape_noise_scale=args.shape_noise_scale,
+            energy_sampling_sigma=args.energy_sampling_sigma,
+            shape_temperature=args.shape_temperature,
         )
     else:
         showers_hat, layer_e_hat, _ = sample_full_shower(
-            energy_model, shape_model, incident, args.latent_dim, device
+            energy_model,
+            shape_model,
+            incident,
+            args.latent_dim,
+            device,
+            energy_noise_scale=args.energy_noise_scale,
+            shape_noise_scale=args.shape_noise_scale,
+            energy_sampling_sigma=args.energy_sampling_sigma,
+            shape_temperature=args.shape_temperature,
         )
     eps = 1e-8
     total_true = layer_e_true.sum(dim=1)
@@ -401,7 +443,10 @@ def evaluate_generator(
         "log1p_mse_layer": float(F.mse_loss(torch.log1p(layer_e_hat), torch.log1p(layer_e_true)).cpu()),
         "mae_layer_fractions": float(torch.mean(torch.abs(frac_hat - frac_true)).cpu()),
         "active_voxel_mae": float(
-            torch.abs((showers_hat > 1e-6).float().sum(dim=1) - (showers_true > 1e-6).float().sum(dim=1)).mean().cpu()
+            torch.abs(
+                active_voxel_counts_torch(showers_hat, args.active_threshold_rel, args.active_threshold_abs)
+                - active_voxel_counts_torch(showers_true, args.active_threshold_rel, args.active_threshold_abs)
+            ).mean().cpu()
         ),
     }
     return metrics, showers_hat.cpu().numpy(), layer_e_hat.cpu().numpy()
@@ -535,7 +580,16 @@ def main() -> None:
     true_showers = test["showers"][: generated_showers.shape[0]].cpu().numpy()
     true_layer_e = test["layer_energies"][: generated_showers.shape[0]].cpu().numpy()
     save_hdf5(out_dir / "generated_showers.hdf5", incident_np, generated_showers, generated_layer_e)
-    plot_validation(out_dir, incident_np, true_showers, generated_showers, true_layer_e, generated_layer_e)
+    plot_validation(
+        out_dir,
+        incident_np,
+        true_showers,
+        generated_showers,
+        true_layer_e,
+        generated_layer_e,
+        active_threshold_rel=args.active_threshold_rel,
+        active_threshold_abs=args.active_threshold_abs,
+    )
 
     with open(out_dir / "metrics.json", "w", encoding="utf-8") as f:
         json.dump({"history": history, "test": metrics, "seconds": time.perf_counter() - t0}, f, indent=2)

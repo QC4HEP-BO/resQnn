@@ -439,14 +439,36 @@ def sample_full_shower(
     incident_energy: torch.Tensor,
     latent_dim: int,
     device: torch.device,
+    energy_noise_scale: float = 1.0,
+    shape_noise_scale: float = 1.0,
+    energy_sampling_sigma: float = 0.0,
+    shape_temperature: float = 1.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, List[torch.Tensor]]:
     """Generate complete showers for a batch of incident energies."""
-    z_energy = torch.randn(incident_energy.shape[0], latent_dim, device=device)
+    z_energy = energy_noise_scale * torch.randn(incident_energy.shape[0], latent_dim, device=device)
     layer_energies = energy_model(incident_energy, z_energy)
-    z_shape = torch.randn(incident_energy.shape[0], len(shape_model.layer_sizes), latent_dim, device=device)
+    if energy_sampling_sigma > 0.0:
+        layer_energies = layer_energies * torch.exp(
+            energy_sampling_sigma * torch.randn_like(layer_energies)
+        )
+    z_shape = shape_noise_scale * torch.randn(incident_energy.shape[0], len(shape_model.layer_sizes), latent_dim, device=device)
     shapes = shape_model(incident_energy, layer_energies, z_shape)
+    shapes = apply_shape_temperature(shapes, shape_temperature)
     showers = reconstruct_showers(layer_energies, shapes)
     return showers, layer_energies, shapes
+
+
+def apply_shape_temperature(shapes: List[torch.Tensor], temperature: float) -> List[torch.Tensor]:
+    """Rescale normalized shape probabilities at sampling time."""
+    if abs(temperature - 1.0) < 1e-8:
+        return shapes
+    if temperature <= 0.0:
+        raise ValueError("shape_temperature must be positive.")
+    result = []
+    for shape in shapes:
+        scaled = shape.clamp_min(1e-12).pow(1.0 / temperature)
+        result.append(scaled / scaled.sum(dim=1, keepdim=True).clamp_min(1e-12))
+    return result
 
 
 def sample_full_shower_coordinate(
@@ -456,11 +478,20 @@ def sample_full_shower_coordinate(
     latent_dim: int,
     layer_coords: List[torch.Tensor],
     device: torch.device,
+    energy_noise_scale: float = 1.0,
+    shape_noise_scale: float = 1.0,
+    energy_sampling_sigma: float = 0.0,
+    shape_temperature: float = 1.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, List[torch.Tensor]]:
     """Generate complete showers with the coordinate-aware shape model."""
-    z_energy = torch.randn(incident_energy.shape[0], latent_dim, device=device)
+    z_energy = energy_noise_scale * torch.randn(incident_energy.shape[0], latent_dim, device=device)
     layer_energies = energy_model(incident_energy, z_energy)
-    z_shape = torch.randn(incident_energy.shape[0], len(shape_model.layer_sizes), latent_dim, device=device)
+    if energy_sampling_sigma > 0.0:
+        layer_energies = layer_energies * torch.exp(
+            energy_sampling_sigma * torch.randn_like(layer_energies)
+        )
+    z_shape = shape_noise_scale * torch.randn(incident_energy.shape[0], len(shape_model.layer_sizes), latent_dim, device=device)
     shapes = shape_model(incident_energy, layer_energies, z_shape, layer_coords)
+    shapes = apply_shape_temperature(shapes, shape_temperature)
     showers = reconstruct_showers(layer_energies, shapes)
     return showers, layer_energies, shapes
