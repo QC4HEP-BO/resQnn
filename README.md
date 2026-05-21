@@ -162,7 +162,7 @@ python train_generative.py \
 --hidden-dim 4 \
 --epochs 1 \
 --batch-size 8 \
---output-dir output/results_coord
+--output-dir output/results_smoke
 ```
 
 

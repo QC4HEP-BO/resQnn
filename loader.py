@@ -200,15 +200,26 @@ def split_generative_data(
     test_size: float = 0.15,
     seed: int = 42,
 ) -> Tuple[dict, dict, dict]:
-    """Split the generative data dictionary into train/validation/test subsets."""
+    """Split the generative data dictionary into train/validation/test subsets.
+
+    Tiny smoke tests may have too few events for three disjoint splits. In that
+    case we reuse the same tiny sample for train/val/test to avoid empty batches.
+    """
     rng = np.random.default_rng(seed)
     n_samples = data["showers"].shape[0]
     indices = rng.permutation(n_samples)
-    n_test = int(test_size * n_samples)
-    n_val = int(val_size * n_samples)
-    test_idx = indices[:n_test]
-    val_idx = indices[n_test : n_test + n_val]
-    train_idx = indices[n_test + n_val :]
+
+    if n_samples < 3:
+        train_idx = val_idx = test_idx = indices
+    else:
+        n_test = max(1, int(test_size * n_samples))
+        n_val = max(1, int(val_size * n_samples))
+        if n_test + n_val >= n_samples:
+            n_test = 1
+            n_val = 1
+        test_idx = indices[:n_test]
+        val_idx = indices[n_test : n_test + n_val]
+        train_idx = indices[n_test + n_val :]
 
     def take(idx):
         subset = {
