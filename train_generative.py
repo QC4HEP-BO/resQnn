@@ -145,6 +145,17 @@ def active_voxel_counts_torch(showers: torch.Tensor, rel_threshold: float, abs_t
     threshold = torch.clamp(rel_threshold * mean_energy, min=abs_threshold)
     return (showers > threshold).float().sum(dim=1)
 
+def reduced_chi2(hist_true: np.ndarray, hist_gen: np.ndarray) -> float:
+    full_bins = (hist_true > 0) | (hist_gen > 0)
+    N_true = hist_true.sum()
+    N_gen  = hist_gen.sum()
+    hist_gen_scaled = hist_gen * (N_true / N_gen)   
+    chi2 = np.sum(
+        (hist_gen_scaled[full_bins]-hist_true[full_bins])**2 /
+        np.maximum(hist_true[full_bins], 1e-8)
+    )
+    ndf = np.sum(full_bins) -1 
+    return chi2 / ndf
 
 def plot_validation(
     out_dir: Path,
@@ -153,6 +164,7 @@ def plot_validation(
     showers_hat: np.ndarray,
     layer_e_true: np.ndarray,
     layer_e_hat: np.ndarray,
+    layer_sizes: List[int],
     active_threshold_rel: float = 1e-3,
     active_threshold_abs: float = 1e-8,
 ) -> None:
@@ -204,10 +216,14 @@ def plot_validation(
         np.log10(np.clip(np.concatenate([positive_true, positive_hat]), 1e-8, None)).max(),
         60,
     )
+    true_hist, _ = np.histogram(np.log10(np.clip(positive_true, 1e-8, None)),bins=bins)
+    gen_hist, _ = np.histogram(np.log10(np.clip(positive_hat, 1e-8, None)),bins=bins)
+    chi2_red = reduced_chi2(true_hist, gen_hist)
     plt.hist(np.log10(np.clip(positive_true, 1e-8, None)), bins=bins, alpha=0.6, density=True, label="true")
     plt.hist(np.log10(np.clip(positive_hat, 1e-8, None)), bins=bins, alpha=0.6, density=True, label="generated")
     plt.xlabel("log10(voxel energy)")
     plt.ylabel("density")
+    plt.title(rf"$\chi^2_{{red}}$ = {chi2_red:.3f}")
     plt.legend()
     plt.tight_layout()
     plt.savefig(out_dir / "voxel_energy_log_hist.png", dpi=160)
@@ -227,6 +243,41 @@ def plot_validation(
     plt.tight_layout()
     plt.savefig(out_dir / "active_voxels.png", dpi=160)
     plt.close()
+
+    layer_dir = out_dir / "voxel_energy_loh_hist_foreach_layer"
+    layer_dir.mkdir(parents=True, exist_ok=True)
+    bin_edges=[0]
+    for size in layer_sizes:
+        bin_edges.append(bin_edges[-1] + size)
+    for layer_idx, size in enumerate(layer_sizes):
+        start, end = bin_edges[layer_idx], bin_edges[layer_idx + 1]
+        layer_true = showers_true[:, start:end]
+        layer_hat = showers_hat[:, start:end]
+        positive_true = layer_true[layer_true > 0]
+        positive_hat = layer_hat[layer_hat > 0]
+        if positive_true.size == 0 and positive_hat.size == 0:
+            continue
+        combined = np.concatenate([np.clip(positive_true, 1e-8, None),np.clip(positive_hat, 1e-8, None),])
+        bins = np.linspace(np.log10(combined).min(), np.log10(combined).max(), 60)
+        true_layer_hist, _ = np.histogram(
+            np.log10(np.clip(positive_true, 1e-8, None)),bins=bins
+        )
+        gen_layer_hist, _ = np.histogram(
+            np.log10(np.clip(positive_hat, 1e-8, None)),bins=bins
+        )
+        chi2_red_layer = reduced_chi2(true_layer_hist, gen_layer_hist)
+        plt.figure(figsize=(6, 5))
+        if positive_true.size > 0:
+            plt.hist(np.log10(np.clip(positive_true, 1e-8, None)),bins=bins, alpha=0.6, density=True, label="true",)
+        if positive_hat.size > 0:
+            plt.hist(np.log10(np.clip(positive_hat, 1e-8, None)),bins=bins, alpha=0.6, density=True, label="generated",)
+        plt.xlabel("log10(voxel energy)")
+        plt.ylabel("density")
+        plt.title(rf"Layer {layer_idx} ({size} voxels) $\chi^2_{{red}}$ = {chi2_red_layer:.3f}")
+        plt.legend()
+        plt.tight_layout()
+        plt.savefig(layer_dir / f"voxel_energy_log_hist_layer{layer_idx}.png", dpi=160)
+        plt.close()
 
 
 def backend_to_qml_device(backend: str) -> str:
@@ -587,6 +638,7 @@ def main() -> None:
         generated_showers,
         true_layer_e,
         generated_layer_e,
+        actual_layer_sizes,
         active_threshold_rel=args.active_threshold_rel,
         active_threshold_abs=args.active_threshold_abs,
     )
