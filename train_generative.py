@@ -15,6 +15,7 @@ import json
 import time
 from pathlib import Path
 from typing import Dict, List, Tuple
+from scipy.spatial.distance import jensenshannon
 
 import h5py
 import matplotlib.pyplot as plt
@@ -146,6 +147,7 @@ def active_voxel_counts_torch(showers: torch.Tensor, rel_threshold: float, abs_t
     return (showers > threshold).float().sum(dim=1)
 
 def reduced_chi2(hist_true: np.ndarray, hist_gen: np.ndarray) -> float:
+    #Returns chi^2/ndf between two hist
     full_bins = (hist_true > 0) | (hist_gen > 0)
     N_true = hist_true.sum()
     N_gen  = hist_gen.sum()
@@ -156,6 +158,32 @@ def reduced_chi2(hist_true: np.ndarray, hist_gen: np.ndarray) -> float:
     )
     ndf = np.sum(full_bins) -1 
     return chi2 / ndf
+
+def jsd_histograms(
+    values_true: np.ndarray,
+    values_hat: np.ndarray,
+) -> float:
+    #Returns the Jensen Shannon distance (square root of divergence)
+    sum_true =values_true.sum()
+    sum_hat = values_hat.sum()
+    if sum_true == 0 or sum_hat == 0:
+        return float("nan")
+    p = values_true / sum_true
+    q = values_hat / sum_hat
+    return float(jensenshannon(p, q, base=2))
+
+def box_statistics(ax, jsd: float, chi: float) -> None:
+    #Writes chi^2/ndf and JSD in a box  
+    chi_stat = rf"$\chi^2_{{red}}$ = {chi:.3f}"
+    JSD_stat = f"JSD = {jsd:.4f}"
+    label = chi_stat + "\n" + JSD_stat
+    ax.text(
+        0.97, 0.97, label,
+        transform=ax.transAxes,
+        ha="right", va="top",
+        fontsize=9,
+        bbox=dict(boxstyle="round", facecolor="white", alpha=0.7, edgecolor="gray"),
+    )
 
 def plot_validation(
     out_dir: Path,
@@ -210,7 +238,7 @@ def plot_validation(
 
     positive_true = showers_true[showers_true > 0]
     positive_hat = showers_hat[showers_hat > 0]
-    plt.figure(figsize=(6, 5))
+    fig, ax = plt.subplots(figsize=(6, 5))
     bins = np.linspace(
         np.log10(np.clip(np.concatenate([positive_true, positive_hat]), 1e-8, None)).min(),
         np.log10(np.clip(np.concatenate([positive_true, positive_hat]), 1e-8, None)).max(),
@@ -219,14 +247,15 @@ def plot_validation(
     true_hist, _ = np.histogram(np.log10(np.clip(positive_true, 1e-8, None)),bins=bins)
     gen_hist, _ = np.histogram(np.log10(np.clip(positive_hat, 1e-8, None)),bins=bins)
     chi2_red = reduced_chi2(true_hist, gen_hist)
-    plt.hist(np.log10(np.clip(positive_true, 1e-8, None)), bins=bins, alpha=0.6, density=True, label="true")
-    plt.hist(np.log10(np.clip(positive_hat, 1e-8, None)), bins=bins, alpha=0.6, density=True, label="generated")
-    plt.xlabel("log10(voxel energy)")
-    plt.ylabel("density")
-    plt.title(rf"$\chi^2_{{red}}$ = {chi2_red:.3f}")
-    plt.legend()
-    plt.tight_layout()
-    plt.savefig(out_dir / "voxel_energy_log_hist.png", dpi=160)
+    jsd = jsd_histograms(true_hist, gen_hist)
+    ax.hist(np.log10(np.clip(positive_true, 1e-8, None)), bins=bins, alpha=0.6, density=True, label="true")
+    ax.hist(np.log10(np.clip(positive_hat, 1e-8, None)), bins=bins, alpha=0.6, density=True, label="generated")
+    ax.set_xlabel("log10(voxel energy)")
+    ax.set_ylabel("density")
+    box_statistics(ax, jsd, chi2_red)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(out_dir / "voxel_energy_log_hist.png", dpi=160)
     plt.close()
 
     active_true = active_voxel_counts_np(showers_true, active_threshold_rel, active_threshold_abs)
@@ -266,17 +295,19 @@ def plot_validation(
             np.log10(np.clip(positive_hat, 1e-8, None)),bins=bins
         )
         chi2_red_layer = reduced_chi2(true_layer_hist, gen_layer_hist)
-        plt.figure(figsize=(6, 5))
+        jsd = jsd_histograms(true_layer_hist, gen_layer_hist)
+        fig, ax = plt.subplots(figsize=(6, 5))
         if positive_true.size > 0:
-            plt.hist(np.log10(np.clip(positive_true, 1e-8, None)),bins=bins, alpha=0.6, density=True, label="true",)
+            ax.hist(np.log10(np.clip(positive_true, 1e-8, None)),bins=bins, alpha=0.6, density=True, label="true",)
         if positive_hat.size > 0:
-            plt.hist(np.log10(np.clip(positive_hat, 1e-8, None)),bins=bins, alpha=0.6, density=True, label="generated",)
-        plt.xlabel("log10(voxel energy)")
-        plt.ylabel("density")
-        plt.title(rf"Layer {layer_idx} ({size} voxels) $\chi^2_{{red}}$ = {chi2_red_layer:.3f}")
-        plt.legend()
-        plt.tight_layout()
-        plt.savefig(layer_dir / f"voxel_energy_log_hist_layer{layer_idx}.png", dpi=160)
+            ax.hist(np.log10(np.clip(positive_hat, 1e-8, None)),bins=bins, alpha=0.6, density=True, label="generated",)
+        ax.set_xlabel("log10(voxel energy)")
+        ax.set_ylabel("density")
+        ax.set_title(rf"Layer {layer_idx} ({size} voxels)")
+        box_statistics(ax, jsd, chi2_red_layer)
+        ax.legend()
+        fig.tight_layout()
+        fig.savefig(layer_dir / f"voxel_energy_log_hist_layer{layer_idx}.png", dpi=160)
         plt.close()
 
 
