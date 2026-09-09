@@ -30,18 +30,29 @@ from models.generative import (
     QReservoirLayerEnergyModel,
     QReservoirLayerShapeModel,
     QReservoirCoordinateShapeModel,
+    energy_score_loss,
     layer_energy_loss,
     reconstruct_showers,
     sample_full_shower,
     sample_full_shower_coordinate,
     shape_cross_entropy,
 )
+MIN_EVENTS = 7
 
 
 def parse_layer_sizes(value: str) -> List[int]:
     if value in LAYER_SIZES:
-        return LAYER_SIZES[value]
-    return [int(x.strip()) for x in value.split(",") if x.strip()]
+        # Copy: the caller must not be able to mutate the module-level preset.
+        return list(LAYER_SIZES[value])
+    sizes = [int(x.strip()) for x in value.split(",") if x.strip()]
+    if not sizes:
+        raise ValueError(
+            f"Could not parse --layer-sizes '{value}'. Use one of "
+            f"{sorted(LAYER_SIZES)} or a comma-separated list of positive ints."
+        )
+    if any(size <= 0 for size in sizes):
+        raise ValueError(f"--layer-sizes must be positive, got {sizes}.")
+    return sizes
 
 
 def parse_args() -> argparse.Namespace:
@@ -53,7 +64,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--demo", action="store_true", help="Use synthetic calorimeter-like data.")
     p.add_argument("--max-samples", type=int, default=512)
     p.add_argument("--nEv", "--n-events", dest="n_events", type=int, default=-1, help="Number of events to use; overrides --max-samples when >0.")
-    p.add_argument("--layer-sizes", type=str, default="dataset_1", help="dataset_1, dataset_1_pions, or comma list.")
+    p.add_argument("--layer-sizes", type=str, default="dataset_1", help=f"One of {sorted(LAYER_SIZES)}, or a comma-separated list.")
     p.add_argument("--dataset", choices=sorted(DATASET_GEOMETRY), default="dataset_1_photons", help="CaloChallenge XML geometry preset.")
     p.add_argument("--geometry-dir", type=str, default="geometry", help="Directory containing XMLHandler.py and XML files.")
     p.add_argument("--geometry-xml", type=str, default=None, help="Optional XML path overriding --dataset. Requires --particle.")
@@ -76,7 +87,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--output-dir", type=str, default="results_generative")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--noise-mode", choices=["pre", "post"], default="pre", help="Where the latent noise enters: 'pre' through the quantum reservoir (original), 'post' concatenated to the reservoir features (shares one quantum pass across an ensemble).")
+    p.add_argument("--loss", choices=["regression", "regression-with-lambda", "energy-score"], default="regression", help="Energy-stage objective. 'regression' is minimised by the conditional mean and collapses the noise; 'regression-with-lambda' is the same loss with the fraction and variance weights exposed ('regression' is the special case 0.2 / 0.0); 'energy-score' is a strictly proper scoring rule.")
+    p.add_argument("--lambda-fraction", type=float, default=0.2, help="Weight of the layer-fraction term. Used by --loss regression-with-lambda.")
+    p.add_argument("--lambda-variance", type=float, default=0.0, help="Weight of the one-sided variance term, which penalises the generator only for being too narrow. It acts on the variance pooled over layers and energies, hence on the marginal spread, not the conditional one.")
+    p.add_argument("--energy-score-samples", type=int, default=2, help="Ensemble members per event for the energy score. 2 already gives an unbiased estimator.")
+    p.add_argument("--energy-score-beta", type=float, default=1.0, help="Exponent of the energy score, must be in (0, 2).")
+    p.add_argument("--lambda-total-score", type=float, default=0.0, help="Weight of an extra energy score on the TOTAL deposited energy. The score on the layer vector is dominated by the layer fractions, so the total gets a weak signal; this gives it a dedicated one.")
     p.add_argument("--lambda-voxel", type=float, default=0.2)
+    p.add_argument("--energy-scale", type=float, default=12.0, help="Divisor applied to log1p(E) when building conditioning features.")
+    p.add_argument("--max-visible-fraction", type=float, default=1.2, help="Hard ceiling on E_deposited/E_incident. Events above it cannot be represented.")
     p.add_argument("--energy-noise-scale", type=float, default=1.0, help="Std multiplier for z_energy during training and sampling.")
     p.add_argument("--shape-noise-scale", type=float, default=1.0, help="Std multiplier for z_shape during training and sampling.")
     p.add_argument("--energy-sampling-sigma", type=float, default=0.0, help="Optional log-normal jitter applied to generated layer energies at sampling time.")
@@ -147,26 +167,39 @@ def active_voxel_counts_torch(showers: torch.Tensor, rel_threshold: float, abs_t
     return (showers > threshold).float().sum(dim=1)
 
 def reduced_chi2(hist_true: np.ndarray, hist_gen: np.ndarray) -> float:
-    #Returns chi^2/ndf between two hist
-    full_bins = (hist_true > 0) | (hist_gen > 0)
-    N_true = hist_true.sum()
-    N_gen  = hist_gen.sum()
-    hist_gen_scaled = hist_gen * (N_true / N_gen)   
+    
+    hist_true = np.asarray(hist_true, dtype=np.float64)
+    hist_gen = np.asarray(hist_gen, dtype=np.float64)
+
+    n_true = hist_true.sum()
+    n_gen = hist_gen.sum()
+    if n_true <= 0 or n_gen <= 0:
+        return float("nan")
+
+    scale = n_true / n_gen
+    hist_gen_scaled = hist_gen * scale
+    variance = hist_true + (scale ** 2) * hist_gen
+    # Bins where both histograms are empty carry no information and no variance.
+    full_bins = variance > 0
+    ndf = int(np.sum(full_bins)) - 1
+    if ndf <= 0:
+        return float("nan")
+
     chi2 = np.sum(
-        (hist_gen_scaled[full_bins]-hist_true[full_bins])**2 /
-        np.maximum(hist_true[full_bins], 1e-8)
+        (hist_gen_scaled[full_bins] - hist_true[full_bins]) ** 2 / variance[full_bins]
     )
-    ndf = np.sum(full_bins) -1 
-    return chi2 / ndf
+    return float(chi2 / ndf)
 
 def jsd_histograms(
     values_true: np.ndarray,
     values_hat: np.ndarray,
 ) -> float:
     #Returns the Jensen Shannon distance (square root of divergence)
-    sum_true =values_true.sum()
+    values_true = np.asarray(values_true, dtype=np.float64)
+    values_hat = np.asarray(values_hat, dtype=np.float64)
+    sum_true = values_true.sum()
     sum_hat = values_hat.sum()
-    if sum_true == 0 or sum_hat == 0:
+    if sum_true <= 0 or sum_hat <= 0:
         return float("nan")
     p = values_true / sum_true
     q = values_hat / sum_hat
@@ -352,6 +385,17 @@ def train_layer_energy_model(
     rng = np.random.default_rng(args.seed)
     history = []
 
+    loss_kind = getattr(args, "loss", "regression")
+    use_energy_score = loss_kind == "energy-score"
+    if loss_kind == "regression-with-lambda":
+        lambda_fraction = getattr(args, "lambda_fraction", 0.2)
+        lambda_variance = getattr(args, "lambda_variance", 0.0)
+    else:
+        lambda_fraction, lambda_variance = 0.2, 0.0
+    if not use_energy_score:
+        print(f"[loss] {loss_kind}: lambda_fraction={lambda_fraction}, "
+              f"lambda_variance={lambda_variance}")
+
     for epoch in range(1, args.epochs + 1):
         model.train()
         parts_epoch = []
@@ -363,10 +407,38 @@ def train_layer_energy_model(
             idx_t = torch.tensor(idx, dtype=torch.long, device=device)
             incident = train["incident_energies"][idx_t]
             true_layers = train["layer_energies"][idx_t]
-            noise = args.energy_noise_scale * torch.randn(len(idx), args.latent_dim, device=device)
 
-            pred_layers = model(incident, noise)
-            loss, parts = layer_energy_loss(true_layers, pred_layers)
+            if use_energy_score:
+                noises = args.energy_noise_scale * torch.randn(
+                    len(idx), args.energy_score_samples, args.latent_dim, device=device
+                )
+                samples = model.forward_many(incident, noises)
+                loss = energy_score_loss(
+                    torch.log1p(samples),
+                    torch.log1p(true_layers),
+                    beta=args.energy_score_beta,
+                )
+                lambda_total = getattr(args, "lambda_total_score", 0.0)
+                if lambda_total > 0.0:
+                    loss = loss + lambda_total * energy_score_loss(
+                        torch.log1p(samples.sum(dim=-1, keepdim=True)),
+                        torch.log1p(true_layers.sum(dim=-1, keepdim=True)),
+                        beta=args.energy_score_beta,
+                    )
+                with torch.no_grad():
+                    _, reference = layer_energy_loss(true_layers, samples[:, 0])
+                parts = {"loss": float(loss.detach().cpu()), **{
+                    key: value for key, value in reference.items() if key != "loss"
+                }}
+            else:
+                noise = args.energy_noise_scale * torch.randn(len(idx), args.latent_dim, device=device)
+                pred_layers = model(incident, noise)
+                # 'regression' e' il caso particolare (0.2, 0.0), quindi i due
+                # rami usano la stessa funzione e restano confrontabili.
+                loss, parts = layer_energy_loss(
+                    true_layers, pred_layers,
+                    lambda_fraction=lambda_fraction, lambda_variance=lambda_variance,
+                )
 
             optimizer.zero_grad()
             loss.backward()
@@ -581,7 +653,22 @@ def main() -> None:
             n_events=args.n_events,
         )
 
+    n_events_loaded = data["showers"].shape[0]
+    if n_events_loaded < MIN_EVENTS:
+        raise ValueError(
+            f"Only {n_events_loaded} events available, but the 70/15/15 split "
+            f"needs at least {MIN_EVENTS} to give a non-empty validation and "
+            f"test set. Increase --nEv."
+        )
+
     train_np, val_np, test_np = split_generative_data(data, seed=args.seed)
+    for name, subset in (("train", train_np), ("val", val_np), ("test", test_np)):
+        if subset["showers"].shape[0] == 0:
+            raise ValueError(
+                f"The {name} split is empty with {n_events_loaded} events. "
+                "Increase --nEv."
+            )
+
     train = to_torch_data(train_np, device)
     val = to_torch_data(val_np, device)
     test = to_torch_data(test_np, device)
@@ -592,6 +679,10 @@ def main() -> None:
             "[data] effective layer sizes differ from requested split: "
             f"requested={layer_sizes}, effective={actual_layer_sizes}"
         )
+    print(
+        f"[data] {n_events_loaded} events, {sum(actual_layer_sizes)} voxels, "
+        f"{n_layers} layers {actual_layer_sizes}"
+    )
 
     qml_device_name = backend_to_qml_device(args.backend)
     print("[model] building EncoderQReservoirDecoder energy and shape models")
@@ -604,6 +695,9 @@ def main() -> None:
         qml_device_name=qml_device_name,
         shots=args.n_shots,
         seed=args.seed,
+        energy_scale=args.energy_scale,
+        max_visible_fraction=args.max_visible_fraction,
+        noise_mode=args.noise_mode,
     ).to(device)
     if args.shape_model == "coordinate":
         coord_dim = train["layer_coords"][0].shape[1]
@@ -617,6 +711,8 @@ def main() -> None:
             qml_device_name=qml_device_name,
             shots=args.n_shots,
             seed=args.seed + 100,
+            energy_scale=args.energy_scale,
+            noise_mode=args.noise_mode,
         ).to(device)
     else:
         shape_model = QReservoirLayerShapeModel(
@@ -628,6 +724,8 @@ def main() -> None:
             qml_device_name=qml_device_name,
             shots=args.n_shots,
             seed=args.seed + 100,
+            energy_scale=args.energy_scale,
+            noise_mode=args.noise_mode,
         ).to(device)
 
     print("[model] quantum reservoir parameters are fixed buffers")

@@ -1,5 +1,7 @@
 """Data loading and preprocessing for generative CaloChallenge prototypes."""
 
+import warnings
+
 import h5py
 import numpy as np
 from pathlib import Path
@@ -7,9 +9,12 @@ from typing import List, Optional, Tuple, Union
 
 
 LAYER_SIZES = {
-    "dataset_1": [288, 144],
-    "dataset_1_pions": [288, 144, 101],
+    "dataset_1_photons": [8, 160, 190, 5, 5],                 # 368 voxels
+    "dataset_1_pions": [8, 100, 100, 5, 150, 160, 10],        # 533 voxels
+    "dataset_2": [144] * 45,                                  # 6480 voxels
+    "dataset_3": [900] * 45,                                  # 40500 voxels
 }
+LAYER_SIZES["dataset_1"] = LAYER_SIZES["dataset_1_photons"]
 
 
 # ------------------------------------------------------------------
@@ -62,13 +67,33 @@ def load_hdf5(
 
 def _split_layers(showers: np.ndarray, layer_sizes: List[int]) -> List[np.ndarray]:
     """Split flat voxel array into per-layer arrays."""
+    n_voxels = showers.shape[1]
+    total = int(sum(layer_sizes))
+    if any(size <= 0 for size in layer_sizes):
+        raise ValueError(f"All layer_sizes must be positive, got {layer_sizes}.")
+    if total > n_voxels:
+        raise ValueError(
+            f"layer_sizes sum to {total} but the showers only have {n_voxels} "
+            f"voxels. Slicing would produce empty layers. Pass the geometry of "
+            f"the dataset you are actually loading (see loader.LAYER_SIZES)."
+        )
+
     layers = []
     idx = 0
     for size in layer_sizes:
         layers.append(showers[:, idx : idx + size])
         idx += size
-    # Remaining voxels go into one extra layer if geometry unknown
-    if idx < showers.shape[1]:
+    # Remaining voxels go into one extra layer if geometry unknown. This is a
+    # fallback, not a geometry: warn loudly so it is never mistaken for one.
+    if idx < n_voxels:
+        warnings.warn(
+            f"layer_sizes cover {idx}/{n_voxels} voxels; the remaining "
+            f"{n_voxels - idx} are lumped into a synthetic extra layer that "
+            f"does not correspond to a calorimeter layer. Use the correct "
+            f"geometry to get physically meaningful layer energies.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         layers.append(showers[:, idx:])
     return layers
 
